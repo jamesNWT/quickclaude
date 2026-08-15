@@ -1,0 +1,6 @@
+# local tooling
+.claude/settings.local.json
+
+# build artifact 
+
+quickclaude
