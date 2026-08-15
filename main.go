@@ -3,7 +3,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"flag"
@@ -15,6 +14,7 @@ import (
 	"time"
 
 	"github.com/anthropics/anthropic-sdk-go"
+	"github.com/charmbracelet/lipgloss"
 )
 
 const version = "0.1.0"
@@ -46,7 +46,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 
 	if *showVersion {
-		fmt.Fprintf(stdout, "quickclaude %s\n", version)
+		bold := lipgloss.NewRenderer(stdout).NewStyle().Bold(true)
+		fmt.Fprintf(stdout, "%s %s\n", bold.Render("quickclaude"), version)
 		return 0
 	}
 
@@ -94,23 +95,19 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 func doStreaming(ctx context.Context, client anthropic.Client, params anthropic.MessageNewParams, stdout, stderr io.Writer) int {
 	stream := client.Messages.NewStreaming(ctx, params)
-	w := bufio.NewWriter(stdout)
-	defer w.Flush()
+	renderer := newBlockRenderer(stdout)
 
-	wroteAny := false
 	for stream.Next() {
 		event := stream.Current()
 		if delta, ok := event.AsAny().(anthropic.ContentBlockDeltaEvent); ok {
 			if text, ok := delta.Delta.AsAny().(anthropic.TextDelta); ok {
-				w.WriteString(text.Text)
-				w.Flush()
-				wroteAny = true
+				renderer.Feed(text.Text)
 			}
 		}
 	}
-	if wroteAny {
-		w.WriteString("\n")
-		w.Flush()
+	renderer.Close()
+	if renderer.wroteAny {
+		fmt.Fprintln(stdout)
 	}
 
 	if err := stream.Err(); err != nil {
@@ -124,28 +121,114 @@ func doNonStreaming(ctx context.Context, client anthropic.Client, params anthrop
 	if err != nil {
 		return reportError(err, stderr)
 	}
+	renderer := newBlockRenderer(stdout)
 	for _, block := range msg.Content {
 		if text, ok := block.AsAny().(anthropic.TextBlock); ok {
-			fmt.Fprintln(stdout, text.Text)
+			renderer.Feed(text.Text)
 		}
 	}
+	renderer.Close()
 	return 0
 }
 
+// blockRenderer streams answer text to w line by line, rendering fenced code
+// blocks (```...```) as a bordered box once their closing fence is seen. Text
+// outside code fences is still written line-by-line as it arrives, so the
+// streaming feel is preserved for everything but the fenced snippet itself.
+type blockRenderer struct {
+	w         io.Writer
+	boxStyle  lipgloss.Style
+	pending   string
+	inCode    bool
+	codeLines []string
+	wroteAny  bool
+}
+
+func newBlockRenderer(w io.Writer) *blockRenderer {
+	return &blockRenderer{
+		w: w,
+		boxStyle: lipgloss.NewRenderer(w).NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(lipgloss.Color("244")).
+			Padding(0, 1),
+	}
+}
+
+func (b *blockRenderer) Feed(chunk string) {
+	b.pending += chunk
+	for {
+		idx := strings.IndexByte(b.pending, '\n')
+		if idx < 0 {
+			break
+		}
+		line := b.pending[:idx]
+		b.pending = b.pending[idx+1:]
+		b.handleLine(line)
+	}
+}
+
+func (b *blockRenderer) handleLine(line string) {
+	if strings.HasPrefix(strings.TrimSpace(line), "```") {
+		if !b.inCode {
+			b.inCode = true
+			b.codeLines = nil
+		} else {
+			b.inCode = false
+			b.flushCodeBox()
+		}
+		return
+	}
+	if b.inCode {
+		b.codeLines = append(b.codeLines, line)
+		return
+	}
+	fmt.Fprintln(b.w, line)
+	b.wroteAny = true
+}
+
+func (b *blockRenderer) flushCodeBox() {
+	fmt.Fprintln(b.w, b.boxStyle.Render(strings.Join(b.codeLines, "\n")))
+	b.wroteAny = true
+}
+
+// Close flushes any trailing partial line left in the buffer once the stream
+// ends. An unterminated code fence (no closing ```) is printed as plain text
+// rather than boxed, since we can't know the block is finished.
+func (b *blockRenderer) Close() {
+	if b.pending == "" {
+		return
+	}
+	if b.inCode {
+		b.codeLines = append(b.codeLines, b.pending)
+		for i, l := range b.codeLines {
+			if i > 0 {
+				fmt.Fprintln(b.w)
+			}
+			fmt.Fprint(b.w, l)
+		}
+	} else {
+		fmt.Fprint(b.w, b.pending)
+	}
+	b.wroteAny = true
+	b.pending = ""
+}
+
 func reportError(err error, stderr io.Writer) int {
+	prefix := lipgloss.NewRenderer(stderr).NewStyle().Bold(true).Foreground(lipgloss.Color("9")).Render("qc:")
+
 	var apiErr *anthropic.Error
 	if errors.As(err, &apiErr) {
 		switch apiErr.StatusCode {
 		case 401:
-			fmt.Fprintln(stderr, "qc: authentication failed — set ANTHROPIC_API_KEY, or run `ant auth login`")
+			fmt.Fprintf(stderr, "%s authentication failed — set ANTHROPIC_API_KEY, or run `ant auth login`\n", prefix)
 		case 429:
-			fmt.Fprintln(stderr, "qc: rate limited — try again in a moment")
+			fmt.Fprintf(stderr, "%s rate limited — try again in a moment\n", prefix)
 		default:
-			fmt.Fprintf(stderr, "qc: API error (%d): %v\n", apiErr.StatusCode, err)
+			fmt.Fprintf(stderr, "%s API error (%d): %v\n", prefix, apiErr.StatusCode, err)
 		}
 		return 1
 	}
-	fmt.Fprintf(stderr, "qc: %v\n", err)
+	fmt.Fprintf(stderr, "%s %v\n", prefix, err)
 	return 1
 }
 
@@ -216,23 +299,26 @@ func envOrInt(key string, fallback int64) int64 {
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprint(w, `qc — quick, one-shot questions to Claude from the command line
+	r := lipgloss.NewRenderer(w)
+	heading := r.NewStyle().Bold(true).Foreground(lipgloss.Color("6"))
+	flag := r.NewStyle().Foreground(lipgloss.Color("14"))
 
-Usage:
-  qc <question>
+	fmt.Fprintf(w, "%s — quick, one-shot questions to Claude from the command line\n\n", heading.Render("qc"))
+	fmt.Fprintf(w, "%s\n", heading.Render("Usage:"))
+	fmt.Fprint(w, `  qc <question>
   qc "how do I find files modified in the last 24 hours"
   some_command 2>&1 | qc why did this fail
 
-Flags:
-  -m, -model string    model to use (default "claude-sonnet-5")
-  -e, -effort string   reasoning effort: low, medium, high, xhigh, max (default "low")
-  -max-tokens int      maximum tokens in the response (default 1024)
-  -system string       extra instructions appended to the system prompt
-  -no-stream           wait for the full response instead of streaming it
-  -version             print the version and exit
-
-Environment:
-  ANTHROPIC_API_KEY     API key (or run "ant auth login")
+`)
+	fmt.Fprintf(w, "%s\n", heading.Render("Flags:"))
+	fmt.Fprintf(w, "  %s    model to use (default \"claude-sonnet-5\")\n", flag.Render("-m, -model string"))
+	fmt.Fprintf(w, "  %s   reasoning effort: low, medium, high, xhigh, max (default \"low\")\n", flag.Render("-e, -effort string"))
+	fmt.Fprintf(w, "  %s      maximum tokens in the response (default 1024)\n", flag.Render("-max-tokens int"))
+	fmt.Fprintf(w, "  %s       extra instructions appended to the system prompt\n", flag.Render("-system string"))
+	fmt.Fprintf(w, "  %s           wait for the full response instead of streaming it\n", flag.Render("-no-stream"))
+	fmt.Fprintf(w, "  %s             print the version and exit\n\n", flag.Render("-version"))
+	fmt.Fprintf(w, "%s\n", heading.Render("Environment:"))
+	fmt.Fprint(w, `  ANTHROPIC_API_KEY     API key (or run "ant auth login")
   QUICKCLAUDE_MODEL     default model
   QUICKCLAUDE_EFFORT    default effort
   QUICKCLAUDE_MAX_TOKENS default max tokens

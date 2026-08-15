@@ -1,6 +1,10 @@
 package main
 
-import "testing"
+import (
+	"bytes"
+	"strings"
+	"testing"
+)
 
 func TestBuildPrompt(t *testing.T) {
 	cases := []struct {
@@ -49,6 +53,63 @@ func TestEnvOrInt(t *testing.T) {
 	t.Setenv("QC_TEST_INT", "not-a-number")
 	if got := envOrInt("QC_TEST_INT", 42); got != 42 {
 		t.Errorf("envOrInt with garbage var = %d, want fallback 42", got)
+	}
+}
+
+func TestBlockRendererBoxesFencedCode(t *testing.T) {
+	var buf bytes.Buffer
+	r := newBlockRenderer(&buf)
+
+	// Split across chunks the way SSE deltas would, including a fence
+	// marker split across two chunks.
+	chunks := []string{
+		"Here's how to do it:\n\n``", "`bash\n",
+		"find . -mtime", " -1\n",
+		"```\n\nThat finds files modified in the last day.\n",
+	}
+	for _, c := range chunks {
+		r.Feed(c)
+	}
+	r.Close()
+
+	out := buf.String()
+	if !strings.Contains(out, "Here's how to do it:") {
+		t.Errorf("missing leading text, got: %q", out)
+	}
+	if !strings.Contains(out, "find . -mtime -1") {
+		t.Errorf("missing code content, got: %q", out)
+	}
+	if !strings.Contains(out, "That finds files modified in the last day.") {
+		t.Errorf("missing trailing text, got: %q", out)
+	}
+	if strings.Contains(out, "```") {
+		t.Errorf("fence markers should not appear in rendered output, got: %q", out)
+	}
+	if !r.wroteAny {
+		t.Error("wroteAny should be true after rendering content")
+	}
+}
+
+func TestBlockRendererUnterminatedFenceFallsBackToPlainText(t *testing.T) {
+	var buf bytes.Buffer
+	r := newBlockRenderer(&buf)
+	r.Feed("```bash\necho hi")
+	r.Close()
+
+	out := buf.String()
+	if !strings.Contains(out, "echo hi") {
+		t.Errorf("expected unterminated fence content to still be printed, got: %q", out)
+	}
+}
+
+func TestBlockRendererPlainTextUnaffected(t *testing.T) {
+	var buf bytes.Buffer
+	r := newBlockRenderer(&buf)
+	r.Feed("just plain text\n")
+	r.Close()
+
+	if got := buf.String(); got != "just plain text\n" {
+		t.Errorf("plain text should pass through unchanged, got: %q", got)
 	}
 }
 
