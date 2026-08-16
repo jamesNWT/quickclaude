@@ -18,6 +18,77 @@ func TestSpinnerStopIsIdempotentAndClearsLine(t *testing.T) {
 	}
 }
 
+func TestSpinnerPauseResumeRedrawsOnCurrentLine(t *testing.T) {
+	var buf bytes.Buffer
+	sp := newSpinner(&buf)
+	sp.start()
+
+	sp.pause()
+	buf.WriteString("some output\n") // simulate the renderer writing a line
+	sp.resume()
+	sp.stop()
+
+	got := buf.String()
+	if !strings.Contains(got, "some output\n") {
+		t.Fatalf("expected the interleaved output to appear, got %q", got)
+	}
+	// After pause, output, resume, stop: a spinner frame should have been
+	// redrawn after "some output\n" and then cleared by stop.
+	after := got[strings.Index(got, "some output\n")+len("some output\n"):]
+	if !strings.Contains(after, "\r") {
+		t.Errorf("expected spinner to redraw after resume, got trailing %q", after)
+	}
+	if !strings.HasSuffix(got, "\r \r") {
+		t.Errorf("expected final output to end with a line-clearing \\r \\r, got %q", got)
+	}
+}
+
+func TestSpinnerPauseResumeAfterStopAreNoOps(t *testing.T) {
+	var buf bytes.Buffer
+	sp := newSpinner(&buf)
+	sp.start()
+	sp.stop()
+
+	before := buf.String()
+	sp.pause()
+	sp.resume()
+
+	if got := buf.String(); got != before {
+		t.Errorf("pause/resume after stop should be no-ops, output changed from %q to %q", before, got)
+	}
+}
+
+func TestBlockRendererPausesAndResumesSpinnerAroundWrites(t *testing.T) {
+	var out bytes.Buffer
+	r := newBlockRenderer(&out)
+
+	var events []string
+	r.pause = func() { events = append(events, "pause") }
+	r.resume = func() { events = append(events, "resume") }
+
+	r.Feed("no newline yet") // buffered only; must not pause/resume
+	if len(events) != 0 {
+		t.Fatalf("expected no pause/resume before a line is written, got %v", events)
+	}
+
+	r.Feed(" now it lands\n")
+	if want := []string{"pause", "resume"}; !equalStrings(events, want) {
+		t.Errorf("expected pause then resume around the write, got %v", events)
+	}
+}
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func TestStderrIsTerminalFalseForNonFileWriter(t *testing.T) {
 	var buf bytes.Buffer
 	if stderrIsTerminal(&buf) {

@@ -128,21 +128,15 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	defer cancel()
 
 	renderer := newBlockRenderer(stdout)
-	onText := renderer.Feed
 
 	var sp *spinner
 	if !cfg.noStream && stderrIsTerminal(stderr) {
 		sp = newSpinner(stderr)
 		sp.start()
-		first := true
-		onText = func(chunk string) {
-			if first {
-				sp.stop()
-				first = false
-			}
-			renderer.Feed(chunk)
-		}
+		renderer.pause = sp.pause
+		renderer.resume = sp.resume
 	}
+	onText := renderer.Feed
 
 	var apiErr error
 	if cfg.noStream {
