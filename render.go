@@ -28,8 +28,11 @@ type blockRenderer struct {
 func newBlockRenderer(w io.Writer) *blockRenderer {
 	return &blockRenderer{
 		w: w,
+		// Top/bottom rule only, no side borders — a full box puts border
+		// characters right next to the command text, which get swept up in
+		// a drag-select or triple-click when copying it.
 		boxStyle: lipgloss.NewRenderer(w).NewStyle().
-			Border(lipgloss.RoundedBorder()).
+			Border(lipgloss.RoundedBorder(), true, false).
 			BorderForeground(lipgloss.Color("244")).
 			Padding(0, 1),
 	}
