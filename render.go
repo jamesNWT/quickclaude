@@ -23,6 +23,13 @@ type blockRenderer struct {
 	codeLines []string
 	blocks    []string // completed fenced code blocks, in order
 	wroteAny  bool
+
+	// pause/resume, when set, bracket every visible write to w. They let a
+	// spinner on a different writer (stderr, sharing the same terminal) hide
+	// itself for the moment a line lands and reappear right under it, so the
+	// gaps between visible chunks still show something is happening.
+	pause  func()
+	resume func()
 }
 
 func newBlockRenderer(w io.Writer) *blockRenderer {
@@ -35,6 +42,19 @@ func newBlockRenderer(w io.Writer) *blockRenderer {
 			Border(lipgloss.RoundedBorder(), true, false).
 			BorderForeground(lipgloss.Color("244")).
 			Padding(0, 1),
+	}
+}
+
+// writeln writes s as a full line to w, pausing and resuming the spinner (if
+// wired up) around the write so its character never lands mid-line.
+func (b *blockRenderer) writeln(s string) {
+	if b.pause != nil {
+		b.pause()
+	}
+	fmt.Fprintln(b.w, s)
+	b.wroteAny = true
+	if b.resume != nil {
+		b.resume()
 	}
 }
 
@@ -66,15 +86,13 @@ func (b *blockRenderer) handleLine(line string) {
 		b.codeLines = append(b.codeLines, line)
 		return
 	}
-	fmt.Fprintln(b.w, line)
-	b.wroteAny = true
+	b.writeln(line)
 }
 
 func (b *blockRenderer) flushCodeBox() {
 	content := strings.Join(b.codeLines, "\n")
 	b.blocks = append(b.blocks, content)
-	fmt.Fprintln(b.w, b.boxStyle.Render(content))
-	b.wroteAny = true
+	b.writeln(b.boxStyle.Render(content))
 }
 
 // Close flushes any trailing partial line left in the buffer once the stream
@@ -172,15 +190,23 @@ func printUsage(w io.Writer) {
 }
 
 // spinner prints a rotating |/-\ to w on a fixed interval, overwriting the
-// same terminal column via \r, until stopped. It's meant to cover the gap
-// before a model produces its first visible output — including the initial
-// network round-trip and, notably, the time spent inside a fenced code
-// block, which blockRenderer buffers silently until the closing fence.
-// Callers are expected to stop it the moment any real content is written.
+// same terminal column via \r, until stopped. It's meant to cover every gap
+// where nothing is visibly happening — the initial network round-trip, the
+// time spent inside a fenced code block that blockRenderer buffers silently
+// until the closing fence, and the pauses between streamed chunks once
+// output has started. Callers pause it immediately before writing any real
+// content and resume it right after, so it reappears under whatever was
+// just printed rather than disappearing for good after the first chunk.
 type spinner struct {
 	w        io.Writer
 	frames   []string
 	interval time.Duration
+
+	mu      sync.Mutex
+	active  bool // currently drawn on screen (as opposed to paused)
+	stopped bool // stop has completed; pause/resume become no-ops
+	frame   int
+
 	stopCh   chan struct{}
 	doneCh   chan struct{}
 	stopOnce sync.Once
@@ -197,28 +223,78 @@ func newSpinner(w io.Writer) *spinner {
 }
 
 func (s *spinner) start() {
-	style := lipgloss.NewRenderer(s.w).NewStyle().Faint(true)
+	s.mu.Lock()
+	s.active = true
+	s.draw()
+	s.mu.Unlock()
+
 	go func() {
 		defer close(s.doneCh)
-		draw := func(i int) { fmt.Fprintf(s.w, "\r%s", style.Render(s.frames[i%len(s.frames)])) }
-		draw(0)
 		ticker := time.NewTicker(s.interval)
 		defer ticker.Stop()
-		for i := 1; ; i++ {
+		for {
 			select {
 			case <-s.stopCh:
-				fmt.Fprint(s.w, "\r \r")
+				s.mu.Lock()
+				if s.active {
+					s.clear()
+					s.active = false
+				}
+				s.stopped = true
+				s.mu.Unlock()
 				return
 			case <-ticker.C:
-				draw(i)
+				s.mu.Lock()
+				if s.active {
+					s.frame++
+					s.draw()
+				}
+				s.mu.Unlock()
 			}
 		}
 	}()
 }
 
-// stop is safe to call more than once (e.g. once from the onText callback
-// when content first arrives, and unconditionally again after the request
-// finishes to cover the zero-output case).
+// draw and clear must be called with mu held.
+func (s *spinner) draw() {
+	style := lipgloss.NewRenderer(s.w).NewStyle().Faint(true)
+	fmt.Fprintf(s.w, "\r%s", style.Render(s.frames[s.frame%len(s.frames)]))
+}
+
+func (s *spinner) clear() {
+	fmt.Fprint(s.w, "\r \r")
+}
+
+// pause hides the spinner so other output can be written cleanly to the
+// same terminal, without stopping its ticking goroutine — resume brings it
+// back on what is now the current line. Safe to call after stop (a no-op).
+func (s *spinner) pause() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopped || !s.active {
+		return
+	}
+	s.clear()
+	s.active = false
+}
+
+// resume redraws the spinner immediately on the current line. Call after
+// writing output so the spinner reappears under whatever was just printed,
+// signaling that streaming is still in progress. Safe to call after stop
+// (a no-op) so a caller can't accidentally leave a stray spinner character
+// behind once the request has finished.
+func (s *spinner) resume() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopped || s.active {
+		return
+	}
+	s.active = true
+	s.draw()
+}
+
+// stop is safe to call more than once (e.g. unconditionally after the
+// request finishes, even if pause/resume were already toggling it).
 func (s *spinner) stop() {
 	s.stopOnce.Do(func() {
 		close(s.stopCh)
