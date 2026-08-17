@@ -1,6 +1,6 @@
-# local tooling
+# local llm tooling
 .claude/settings.local.json
+.claude/worktrees/
 
-# build artifact 
-
+# build artifacts
 quickclaude
