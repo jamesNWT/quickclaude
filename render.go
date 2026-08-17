@@ -167,7 +167,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintf(w, "%s — quick, one-shot questions to Claude from the command line\n\n", heading.Render("qc"))
 	fmt.Fprintf(w, "%s\n", heading.Render("Usage:"))
 	fmt.Fprint(w, `  qc <question>
-  qc "how do I find files modified in the last 24 hours"
+  qc how do I find files modified in the last 24 hours
   some_command 2>&1 | qc why did this fail
   qc -- -1 rated compression tools    (use -- if the question itself starts with a dash)
 
