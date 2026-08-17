@@ -145,13 +145,25 @@ func (b *blockRenderer) flushPending() {
 	b.wroteAny = true
 }
 
-// reportError prints a styled "qc:" prefix followed by err's message. It has
-// no knowledge of any particular LLM provider — turning raw SDK errors into
-// friendly text is each provider implementation's job (see claudeError).
-func reportError(err error, stderr io.Writer) int {
-	prefix := lipgloss.NewRenderer(stderr).NewStyle().Bold(true).Foreground(lipgloss.Color("9")).Render("qc:")
-	fmt.Fprintf(stderr, "%s %v\n", prefix, err)
-	return 1
+// reportError prints err in red behind a bold "qc:" prefix. It has no
+// knowledge of any particular LLM provider — turning raw SDK errors into
+// friendly text is each provider implementation's job (see claudeError) — and
+// no opinion on what the failure means for the process, which is run's call
+// alone (see fail). Color 9 is the terminal's own bright red, so the line
+// matches whatever palette the user has chosen; lipgloss drops the styling
+// entirely when stderr isn't a terminal.
+func reportError(err error, stderr io.Writer) {
+	red := lipgloss.NewRenderer(stderr).NewStyle().Foreground(lipgloss.Color("9"))
+	fmt.Fprintf(stderr, "%s %s\n", red.Bold(true).Render("qc:"), red.Render(fmt.Sprint(err)))
+}
+
+// reportHint prints an indented, faint follow-up line under a reported
+// error. A hint is advice on fixing the error above it, not a second thing
+// that went wrong, so it deliberately doesn't repeat the "qc:" prefix — that
+// would read as two separate failures.
+func reportHint(msg string, stderr io.Writer) {
+	faint := lipgloss.NewRenderer(stderr).NewStyle().Faint(true)
+	fmt.Fprintf(stderr, "    %s\n", faint.Render(msg))
 }
 
 func printVersion(w io.Writer, v string) {

@@ -184,6 +184,53 @@ func TestParseFlagsHelpReturnsErrHelp(t *testing.T) {
 	}
 }
 
+func TestDoCopyWithNoBlocksReturnsError(t *testing.T) {
+	var stdout bytes.Buffer
+	err := doCopy(nil, &stdout)
+	if err == nil {
+		t.Fatal("expected an error when there is no command block to copy")
+	}
+	if stdout.Len() != 0 {
+		t.Errorf("expected nothing on stdout, got %q", stdout.String())
+	}
+}
+
+func TestDoRunWithNoBlocksReturnsError(t *testing.T) {
+	var stdout bytes.Buffer
+	err := doRun(nil, &stdout)
+	if err == nil {
+		t.Fatal("expected an error when there is no command block to run")
+	}
+	if stdout.Len() != 0 {
+		t.Errorf("expected no confirmation prompt on stdout, got %q", stdout.String())
+	}
+}
+
+func TestFailReportsOrdinaryErrorsAsExitError(t *testing.T) {
+	var stderr bytes.Buffer
+	if got := fail(errors.New("something broke"), &stderr); got != exitError {
+		t.Errorf("fail returned %d, want exitError (%d)", got, exitError)
+	}
+	if !strings.Contains(stderr.String(), "something broke") {
+		t.Errorf("expected the error message on stderr, got %q", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "qc:") {
+		t.Errorf("expected the qc: prefix on stderr, got %q", stderr.String())
+	}
+}
+
+func TestFailAdoptsCommandExitStatusSilently(t *testing.T) {
+	// A -run command that exited non-zero has already printed its own
+	// diagnostics, so qc inherits its status without adding a line of its own.
+	var stderr bytes.Buffer
+	if got := fail(&commandExitError{status: 7}, &stderr); got != exitCode(7) {
+		t.Errorf("fail returned %d, want 7", got)
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("expected nothing on stderr for a failed command, got %q", stderr.String())
+	}
+}
+
 func TestSystemPromptIncludesEnvironment(t *testing.T) {
 	prompt := systemPrompt("")
 	if prompt == "" {
